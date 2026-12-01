@@ -5,10 +5,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.0.3] - 2026-12-01
+
 ### Added
 
 - Re-export comlink `transfer`, so callers mark transferables against the
   same comlink instance the pool sends through.
+- A weekly CI job runs the tests with the latest squint-cljs.
+
+### Changed
+
+- squint-cljs is a peer dependency, `>=0.16.215`, with no upper limit. A
+  later squint release does not need a new worker-router release.
+- The build uses squint-cljs 0.16.215, an exact devDependency.
+- The esbuild devDependency is 0.28 and the Playwright devDependency is
+  1.65.
 
 ## [0.0.2] - 2026-08-24
 
@@ -40,6 +51,7 @@ Initial release.
   external to the published bundle; a bundler resolves them, or map them
   in an import map for browsers without one.
 
-[Unreleased]: https://github.com/willcohen/worker-router/compare/0.0.2...HEAD
+[Unreleased]: https://github.com/willcohen/worker-router/compare/0.0.3...HEAD
+[0.0.3]: https://github.com/willcohen/worker-router/compare/0.0.2...0.0.3
 [0.0.2]: https://github.com/willcohen/worker-router/compare/0.0.1...0.0.2
 [0.0.1]: https://github.com/willcohen/worker-router/releases/tag/0.0.1

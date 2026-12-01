@@ -1,6 +1,6 @@
 {
   "name": "@wcohen/worker-router",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "publishConfig": {
     "access": "public"
   },
@@ -30,12 +30,15 @@
     "test": "node test/cljc/pool_test.mjs"
   },
   "dependencies": {
-    "comlink": "^4.4.2",
-    "squint-cljs": "^0.14.208"
+    "comlink": "^4.4.2"
+  },
+  "peerDependencies": {
+    "squint-cljs": ">=0.16.215"
   },
   "devDependencies": {
-    "esbuild": "^0.27.3",
-    "playwright": "^1.61.1"
+    "esbuild": "^0.28.2",
+    "playwright": "^1.65.1",
+    "squint-cljs": "0.16.215"
   },
   "keywords": [
     "worker-router",
