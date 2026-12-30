@@ -5,10 +5,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.0.3] - 2026-12-29
+
 ### Added
 
-- Re-export comlink `transfer`, so callers mark transferables against the
-  same comlink instance the pool sends through.
+- Re-export Comlink `transfer` from the package entrypoint.
+- Pass `{ transfer }` as the second argument to handler factories and `handler.init`.
+
+### Changed
+
+- Move `squint-cljs` to `peerDependencies` (`>=0.16.215`, dev `0.16.220`). Upgrade `squint-cljs` from `0.14` or `0.15` first.
+- Update `esbuild` (`0.28`) and `playwright` (`1.66`), and run the npm build scripts from `bb.edn`.
+- Browser: terminate a worker after an uncaught error instead of leaving it running.
+- Unify `pool.worker(i)` onto the same dispatching proxy as `pool.any()` (`typeof pool.worker(i)` is `"function"`).
+
+### Fixed
+
+- Release settled call results and `create()` `init` payloads instead of retaining them for the life of the worker.
+- Browser: reject calls when a worker closes itself (`self.close()`), and call `event.preventDefault()` on contained worker errors.
+- Avoid unhandled rejections from `JSON.stringify` on module proxies and from re-entrant `pool.terminate()` during argument preparation.
+- Settle `pool.terminate()` promptly when a worker dies during `destroy()`, and keep Node alive until shutdown finishes.
+- Replace DOM-only `Transferable[]` with `readonly object[]` in `index.d.ts`, add `prepack`, and list `types` before `import` in `exports`.
 
 ## [0.0.2] - 2026-08-24
 
@@ -40,6 +57,7 @@ Initial release.
   external to the published bundle; a bundler resolves them, or map them
   in an import map for browsers without one.
 
-[Unreleased]: https://github.com/willcohen/worker-router/compare/0.0.2...HEAD
+[Unreleased]: https://github.com/willcohen/worker-router/compare/0.0.3...HEAD
+[0.0.3]: https://github.com/willcohen/worker-router/compare/0.0.2...0.0.3
 [0.0.2]: https://github.com/willcohen/worker-router/compare/0.0.1...0.0.2
 [0.0.1]: https://github.com/willcohen/worker-router/releases/tag/0.0.1
