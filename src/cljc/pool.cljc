@@ -41,17 +41,13 @@
 (def ^:private PROBE-KEYS
   (new js/Set #js ["then" "toJSON" "valueOf" "toString" "constructor"]))
 
-(defn ^:private detect-runtime []
+(defn detectRuntime []
   (let [mp (.-process js/globalThis)]
     (if (and mp
              (.-versions mp)
              (string? (.-node (.-versions mp))))
       "node"
       "browser")))
-
-(defn detectRuntime []
-  ;; camelCase public alias mirroring the TS surface.
-  (detect-runtime))
 
 (defn ^:private resolve-size [size]
   (if (= size "auto")
@@ -80,7 +76,7 @@
   "Spawn one worker for `bootstrap-url`. Returns a handle
    #js {:raw :endpoint :terminate}."
   [bootstrap-url]
-  (if (= (detect-runtime) "node")
+  (if (= (detectRuntime) "node")
     (let [wt        (await (js/import "node:worker_threads"))
           NW        (.-Worker wt)
           ne-mod    (await (js/import "comlink/dist/esm/node-adapter.mjs"))
@@ -258,20 +254,10 @@
   ;; back into each other through the single sum. Dead workers are skipped
   ;; while any live one remains; if all are dead the pick falls through
   ;; to the full set and count-call rejects with a useful error.
-  (let [alive       (.filter all-records (fn [r] (not (.-dead r))))
-        records-arr (if (pos? (.-length alive)) alive all-records)
-        n (alength records-arr)
-        w0 (aget records-arr 0)]
-    (loop [i 1
-           best w0
-           best-load (worker-load w0)]
-      (if (< i n)
-        (let [w (aget records-arr i)
-              load (worker-load w)]
-          (if (< load best-load)
-            (recur (inc i) w load)
-            (recur (inc i) best best-load)))
-        best))))
+  (let [alive (.filter all-records (fn [r] (not (.-dead r))))]
+    (.reduce (if (pos? (.-length alive)) alive all-records)
+             (fn [best w]
+               (if (< (worker-load w) (worker-load best)) w best)))))
 
 (defn ^:private dispatch-proxy
   "The proxy that worker(i) and any() return. It records the path of
@@ -467,12 +453,6 @@
                                     (dec (.-claims worker)))))]
              #js {:index (.-index worker) :release release})))
        :terminate
-       ;; Returns a Promise directly (no inner async/await): squint
-       ;; doesn't propagate `^:async` onto anonymous `fn` forms nested
-       ;; in `#js {}` value positions, so an `await` here would land in
-       ;; a non-async function and fail compile. Observationally
-       ;; equivalent for callers that `await pool.terminate()`.
-       ;;
        ;; Idempotent: the teardown promise is built once and cached, so
        ;; a second terminate() returns the same in-flight promise and
        ;; awaits real completion rather than resolving early.
@@ -541,7 +521,7 @@
       (throw (js/Error.
               (str "worker-router: size must be a positive integer, got "
                    size))))
-    (let [runtime           (detect-runtime)
+    (let [runtime           (detectRuntime)
           bootstrap         (.-bootstrap opts)
           bootstrap-timeout (or (.-bootstrapTimeoutMs opts)
                                 DEFAULT-BOOTSTRAP-TIMEOUT-MS)

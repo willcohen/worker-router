@@ -70,7 +70,7 @@ async function loadAllHandlers(handlers, context) {
       }
     },
   };
-  return { exposed };
+  return exposed;
 }
 
 // Comlink keeps a transfer mark in a table of one copy of its module.
@@ -98,7 +98,7 @@ async function main() {
         // Node resolves bare specifiers via node_modules, so comlinkUrl is
         // optional here; fall back to the bare import for older pools.
         const Comlink = await import(msg.comlinkUrl ?? "comlink");
-        const { exposed } = await loadAllHandlers(
+        const exposed = await loadAllHandlers(
           msg.handlers,
           handlerContext(Comlink),
         );
@@ -128,7 +128,7 @@ async function main() {
         // Browser worker realm has no import map -> the pool sends comlink's
         // already-resolved absolute URL in the bootstrap message.
         const Comlink = await import(ev.data.comlinkUrl);
-        const { exposed } = await loadAllHandlers(
+        const exposed = await loadAllHandlers(
           ev.data.handlers,
           handlerContext(Comlink),
         );
