@@ -4,9 +4,10 @@
 // See LICENSE for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-export async function create(init) {
+export async function create(init, context) {
   const prefix = init?.prefix ?? 'factory';
   return {
     greet(name) { return `${prefix}:${name}`; },
+    canTransfer() { return typeof context?.transfer === 'function'; },
   };
 }

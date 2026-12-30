@@ -31,13 +31,13 @@
 (def ^:private WORKER-ROUTER-COORDINATOR-KEY "__worker_router__")
 
 ;; Property names that promise machinery, JSON.stringify, and string
-;; coercion probe on arbitrary objects. Both dispatch proxies delegate
-;; these to the raw target instead of throwing (worker(i)) or recording
-;; a call path (any()), so proxies are safe to await, log, and
-;; serialize. None is a plausible module key: each would shadow an
-;; Object.prototype member. Delegation (not undefined) matters for
-;; toString/valueOf -- returning undefined would break string coercion
-;; with a TypeError instead of using the prototype implementations.
+;; coercion probe on arbitrary objects. The dispatch proxy delegates
+;; these to its raw target instead of recording a call path, so proxies
+;; are safe to await, log, and serialize. None is a plausible key: each
+;; would shadow an Object.prototype member. Delegation (not undefined)
+;; matters for toString/valueOf -- returning undefined would break string
+;; coercion with a TypeError instead of using the prototype
+;; implementations.
 (def ^:private PROBE-KEYS
   (new js/Set #js ["then" "toJSON" "valueOf" "toString" "constructor"]))
 
@@ -102,7 +102,7 @@
                         (.terminate raw)
                         (when (.-blob shim)
                           (js/URL.revokeObjectURL (.-url shim)))
-                        nil)})))
+                        js/undefined)})))
 
 (defn ^:async ^:private await-ready
   "Resolve on the first 'worker-router/ready' message from `handle.raw`;
@@ -135,7 +135,11 @@
                                             (= t "worker-router/error")
                                             (reject (js/Error.
                                                      (str "worker-router: worker bootstrap failed: "
-                                                          message)))))]
+                                                          message)))
+
+                                            (= t "worker-router/closing")
+                                            (reject (js/Error.
+                                                     "worker-router: worker closed itself during bootstrap"))))]
                              (cond
                                (and (.-on raw) (.-removeListener raw))
                                (let [msg-listener  (fn [m]
@@ -165,6 +169,8 @@
                                                     (on-msg (some-> ev .-data .-type)
                                                             (some-> ev .-data .-message)))
                                      err-listener (fn [ev]
+                                                    (when (.-preventDefault ev)
+                                                      (.preventDefault ev))
                                                     (reject
                                                      (js/Error.
                                                       (str "worker-router: worker error during bootstrap: "
@@ -182,27 +188,36 @@
         (when-let [tid @timeout-id]
           (js/clearTimeout tid))))))
 
+(defn ^:private fail-waiters
+  "Reject each call in flight on `worker` with one error. Then clear
+   `worker.waiters`."
+  [worker message]
+  (let [waiters (.-waiters worker)
+        err     (js/Error. message)]
+    (.forEach waiters (fn [reject] (reject err)))
+    (.clear waiters)))
+
 (defn ^:private count-call
-  "Increment `worker.pending`, run `invoke` (a 0-arg fn performing the
-   underlying Comlink call), and decrement on settle. A synchronous throw
-   from `invoke` is funneled into a rejected promise so the decrement still
-   runs and the caller still observes the error. The decrement `.finally`
-   chain carries a terminal `.catch` so its view of a rejection isn't
-   reported as unhandledRejection; the returned promise keeps the rejection
-   for the caller.
+  "Run `invoke` (a 0-arg fn that makes the Comlink call) and return a
+   promise of its result. While the call is in flight, the `reject` of
+   that promise is in `worker.waiters`. The number of entries in the set
+   is the number of calls in flight on the worker.
 
-   Rejects up front when the pool is terminated or the worker has died:
-   dispatching into a gone worker is a Comlink call that never settles, so
-   without this guard a stale proxy hangs its caller silently.
+   Reject immediately when the pool is terminated or the worker is dead,
+   because a Comlink call to a dead worker does not settle.
 
-   For a call that WAS dispatched while the worker was live and is still in
-   flight when the worker later terminates or crashes, the underlying Comlink
-   call never settles either. Racing it against the worker's `signal` (a
-   promise that rejects on terminate or death) rejects the caller instead of
-   wedging it. The pending decrement hangs off the raced promise, so it fires
-   exactly once whichever side wins; the losing Comlink promise keeps a
-   reaction attached (via Promise.race) so its later settlement isn't an
-   unhandledRejection."
+   A call in flight when its worker dies or the pool terminates does not
+   settle. `fail-waiters` rejects that call through the set.
+
+   A call removes its `reject` from the set when it settles. Do not
+   replace the set with a race of each call against one promise for each
+   worker. That promise lives as long as the worker, and it keeps the
+   result of each call that raced against it. That was a leak of one
+   result for each call.
+
+   `invoke` runs before the `reject` goes into the set. If `invoke`
+   throws, the Promise constructor rejects the returned promise, and the
+   set does not change."
   [worker invoke]
   (cond
     (.-terminated worker)
@@ -213,53 +228,34 @@
                                        (.-index worker) " is dead")))
 
     :else
-    (do
-      (set! (.-pending worker) (inc (.-pending worker)))
-      (let [p     (try
-                    (js/Promise.resolve (invoke))
-                    (catch :default e (js/Promise.reject e)))
-            raced (js/Promise.race #js [p (.-signal worker)])]
-        (-> raced
-            (.finally (fn [] (set! (.-pending worker) (dec (.-pending worker)))))
-            (.catch (fn [_])))
-        raced))))
+    (new js/Promise
+         (fn [resolve reject]
+           (let [waiters (.-waiters worker)
+                 p       (invoke)
+                 ;; If `fail-waiters` rejected the call first, `f` does
+                 ;; nothing. Because a late rejection of `p` has a handler
+                 ;; here, it is not an unhandledRejection.
+                 settle  (fn [f] (fn [v] (.delete waiters reject) (f v)))]
+             (cond
+               (.-terminated worker)
+               (reject (js/Error. "worker-router: pool terminated"))
 
-(defn ^:private wrap-for-counting
-  "Recursive Proxy: every invocation at any depth beneath a module key is
-   counted via count-call. Symbol property access passes through unchanged
-   so Comlink internals (releaseProxy, finalizer) aren't counted."
-  [worker inner]
-  (cond
-    ;; squint nil? compiles to `== null`, which covers undefined too.
-    (nil? inner) inner
-    ;; Wrap functions and reference types (plain objects, class
-    ;; instances, arrays, Comlink Remote proxies) so invocations at any
-    ;; depth are counted; let number/string/boolean primitives pass
-    ;; through untouched. nil and undefined are handled above.
-    (or (fn? inner)
-        (and (not (number? inner))
-             (not (string? inner))
-             (not (boolean? inner))))
-    (new js/Proxy inner
-         #js {:get (fn [target prop receiver]
-                     ;; string? on the Proxy `get` trap's prop arg is true
-                     ;; for string property keys and false for symbol keys.
-                     ;; Symbol keys (Comlink.releaseProxy / .finalizer)
-                     ;; pass through without re-wrapping.
-                     (if (string? prop)
-                       (wrap-for-counting worker
-                                          (js/Reflect.get target prop receiver))
-                       (js/Reflect.get target prop receiver)))
-              :apply (fn [target this-arg args]
-                       (count-call worker
-                                   (fn [] (js/Reflect.apply target this-arg args))))})
-    :else inner))
+               (.-dead worker)
+               (reject (js/Error. (str "worker-router: worker "
+                                       (.-index worker) " is dead")))
+
+               :else
+               (.add waiters reject))
+             (.then (js/Promise.resolve p) (settle resolve) (settle reject)))))))
+
+(defn ^:private worker-load [worker]
+  (+ (.-size (.-waiters worker)) (.-claims worker)))
 
 (defn ^:private pick-least-loaded [all-records]
   ;; Strict `<` (not `<=`) so ties break to the lowest-index worker.
-  ;; argmin(pending + claims): both `any()` and `claim()` consume picks
-  ;; here, so transient (pending) and durable (claims) load feed back
-  ;; into each other through the single sum. Dead workers are skipped
+  ;; argmin(calls in flight + claims): both `any()` and `claim()` consume
+  ;; picks here, so transient (in-flight) and durable (claims) load feed
+  ;; back into each other through the single sum. Dead workers are skipped
   ;; while any live one remains; if all are dead the pick falls through
   ;; to the full set and count-call rejects with a useful error.
   (let [alive       (.filter all-records (fn [r] (not (.-dead r))))
@@ -268,39 +264,33 @@
         w0 (aget records-arr 0)]
     (loop [i 1
            best w0
-           best-load (+ (.-pending w0) (.-claims w0))]
+           best-load (worker-load w0)]
       (if (< i n)
         (let [w (aget records-arr i)
-              load (+ (.-pending w) (.-claims w))]
+              load (worker-load w)]
           (if (< load best-load)
             (recur (inc i) w load)
             (recur (inc i) best best-load)))
         best))))
 
-(defn ^:private dispatching-proxy [worker registered-modules]
-  (new js/Proxy
-       #js {}
-       #js {:get (fn [target key receiver]
-                   (cond
-                     (not (string? key)) js/undefined
-                     (.has PROBE-KEYS key) (js/Reflect.get target key receiver)
-                     (not (.has registered-modules key))
-                     (throw (js/Error.
-                             (str "worker-router: unknown module key \""
-                                  key "\"")))
-                     :else
-                     (let [inner (aget (.-proxy worker) key)]
-                       (wrap-for-counting worker inner))))}))
+(defn ^:private dispatch-proxy
+  "The proxy that worker(i) and any() return. It records the path of
+   property reads (the module, then the method). It sends nothing until
+   the caller invokes it.
 
-(defn ^:private any-proxy
-  "Least-loaded dispatch proxy whose worker pick is deferred to the terminal
-   call: pick-least-loaded runs inside the apply trap, not when any() is
-   called, so the load it reads is current. Two any() proxies obtained before
-   either is invoked each pick independently at their own call moment. The
-   proxy records the module/method access path; the first hop is validated
-   against registered-modules eagerly so an unknown key throws at access time
-   (matching the affinity proxy). At apply it picks the worker, walks that
-   worker's Comlink proxy along the recorded path, and counts the call."
+   At the call, it picks the least-loaded record of `records-arr`, walks
+   the Comlink proxy of that worker along the path, and counts the call.
+   Because the pick occurs at the call and not at any(), the load that it
+   reads is current, and two any() proxies pick independently. worker(i)
+   gives an array of one record, and the pick is then that worker.
+
+   The first key of the path must be a registered module. An unknown key
+   throws when the caller reads it.
+
+   Do not give worker(i) a wrapper around the Comlink proxy. With that
+   wrapper, a read of `toJSON` became a call to the worker, and
+   JSON.stringify of a module proxy ended node with an unhandled
+   rejection."
   [records-arr registered-modules path]
   (new js/Proxy (fn [])
        #js {:get (fn [target key receiver]
@@ -318,12 +308,12 @@
                          (throw (js/Error.
                                  (str "worker-router: unknown module key \""
                                       key "\""))))
-                       (any-proxy records-arr registered-modules
-                                  (.concat path #js [key])))))
+                       (dispatch-proxy records-arr registered-modules
+                                       (.concat path #js [key])))))
             :apply (fn [_target _this args]
                      (when (zero? (.-length path))
                        (throw (js/Error.
-                               "worker-router: any() proxy invoked before selecting a module method")))
+                               "worker-router: proxy invoked before selecting a module method")))
                      (let [worker   (pick-least-loaded records-arr)
                            last-idx (dec (.-length path))
                            parent   (.reduce (.slice path 0 last-idx)
@@ -334,19 +324,36 @@
                                    (fn [] (js/Reflect.apply f parent args)))))}))
 
 (defn ^:private resolve-within
-  "Race `p` against a timer that RESOLVES (undefined) after `ms`. Used for
-   terminate's shutdown phase: giving up on a wedged worker must not fail
-   the teardown, so the timer resolves rather than rejects. The timer is
-   cleared (or unref'd where supported) so it never holds the event loop."
-  [p ms]
+  "Race `p` against a timer that RESOLVES (undefined) after `ms`, and
+   optionally against `waiters` (the worker's death-waiter Set). Used for
+   terminate's shutdown phase: giving up on a wedged or dying worker must
+   not fail teardown, so timeout and worker death both resolve undefined.
+   The timer stays ref'd while shutdown is pending and is cleared on every
+   settlement path so Node does not exit before teardown completes."
+  [p ms waiters]
   (new js/Promise
        (fn [resolve reject]
-         (let [tid (js/setTimeout (fn [] (resolve js/undefined)) ms)]
-           (when (and tid (.-unref tid))
-             (.unref tid))
+         (let [done    (volatile! false)
+               tid     (volatile! nil)
+               on-dead (fn on-dead [_err]
+                         (when-not @done
+                           (vreset! done true)
+                           (js/clearTimeout @tid)
+                           (resolve js/undefined)))
+               finish  (fn [f v]
+                         (when-not @done
+                           (vreset! done true)
+                           (js/clearTimeout @tid)
+                           (when waiters (.delete waiters on-dead))
+                           (f v)))]
+           (when waiters (.add waiters on-dead))
+           (vreset! tid
+                    (js/setTimeout
+                     (fn [] (finish resolve js/undefined))
+                     ms))
            (-> (js/Promise.resolve p)
-               (.then (fn [v] (js/clearTimeout tid) (resolve v))
-                      (fn [e] (js/clearTimeout tid) (reject e))))))))
+               (.then (fn [v] (finish resolve v))
+                      (fn [e] (finish reject e))))))))
 
 (defn ^:private watch-liveness
   "Attach for-the-worker's-lifetime error/exit listeners that flag the
@@ -358,11 +365,8 @@
   (let [raw  (.-raw (.-handle record))
         mark (fn []
                (set! (.-dead record) true)
-               ;; Reject any call still in flight on this worker. Rejecting an
-               ;; already-settled signal (e.g. exit after error) is a no-op.
-               ((.-signalReject record)
-                (js/Error. (str "worker-router: worker "
-                                (.-index record) " died"))))]
+               (fail-waiters record (str "worker-router: worker "
+                                         (.-index record) " died")))]
     (cond
       (and (.-on raw) (.-removeListener raw))
       (do
@@ -386,12 +390,132 @@
                                    "exited unexpectedly (code" code ")")))))
 
       (.-addEventListener raw)
-      (.addEventListener raw "error"
-                         (fn [ev]
-                           (mark)
-                           (js/console.error "worker-router: worker"
-                                             (.-index record) "error:"
-                                             (or (.-message ev) ev)))))))
+      (do
+        (.addEventListener raw "error"
+                           (fn [ev]
+                             (when (.-preventDefault ev)
+                               (.preventDefault ev))
+                             (mark)
+                             ;; A node worker exits after an uncaught error. A
+                             ;; browser worker continues to run, and keeps its
+                             ;; memory. Stop it, because the pool sends it no
+                             ;; more calls.
+                             ((.-terminate (.-handle record)))
+                             (js/console.error "worker-router: worker"
+                                               (.-index record) "error:"
+                                               (or (.-message ev) ev))))
+        ;; A browser has no 'exit' event. The bootstrap sends this message
+        ;; before a worker closes itself. Because a `destroy` can close the
+        ;; worker during terminate(), a close after terminate() starts gets
+        ;; no log.
+        (.addEventListener raw "message"
+                           (fn [ev]
+                             (when (= "worker-router/closing"
+                                      (some-> ev .-data .-type))
+                               (mark)
+                               (when-not (.-terminated record)
+                                 (js/console.error "worker-router: worker"
+                                                   (.-index record)
+                                                   "closed itself")))))))))
+
+(defn ^:private pool-object
+  "The pool object that create() returns.
+
+   Keep this function apart from create-pool. In V8, the closures of one
+   scope share each variable that one of them uses. In create-pool, squint
+   compiles `(or (.-x opts) d)` to a closure that uses `opts`. When the
+   functions of the pool were in that scope, the pool kept `opts` and
+   each `init` payload for its life."
+  [records-arr registered-modules runtime shutdown-timeout]
+  (let [size (.-length records-arr)
+        ;; Holds the in-flight teardown promise. nil until terminate()
+        ;; is first called; set synchronously on that call so both
+        ;; assert-live (dispatch guard) and repeat terminate() calls
+        ;; observe it immediately and share the one teardown.
+        terminate-promise  (volatile! nil)
+        assert-live (fn []
+                      (when @terminate-promise
+                        (throw (js/Error. "worker-router: pool terminated"))))]
+    #js {:size size
+       :runtime runtime
+       :registeredModules registered-modules
+       :worker
+       (fn [index]
+         (assert-live)
+         (when (or (not (js/Number.isInteger index))
+                   (< index 0)
+                   (>= index size))
+           (throw (js/RangeError.
+                   (str "worker-router: worker index " index
+                        " out of range [0, " size ")"))))
+         (dispatch-proxy #js [(aget records-arr index)]
+                         registered-modules #js []))
+       :any
+       (fn []
+         (assert-live)
+         (dispatch-proxy records-arr registered-modules #js []))
+       :claim
+       (fn []
+         (assert-live)
+         (let [worker (pick-least-loaded records-arr)]
+           (set! (.-claims worker) (inc (.-claims worker)))
+           (let [released (volatile! false)
+                 release  (fn []
+                            (when-not @released
+                              (vreset! released true)
+                              (set! (.-claims worker)
+                                    (dec (.-claims worker)))))]
+             #js {:index (.-index worker) :release release})))
+       :terminate
+       ;; Returns a Promise directly (no inner async/await): squint
+       ;; doesn't propagate `^:async` onto anonymous `fn` forms nested
+       ;; in `#js {}` value positions, so an `await` here would land in
+       ;; a non-async function and fail compile. Observationally
+       ;; equivalent for callers that `await pool.terminate()`.
+       ;;
+       ;; Idempotent: the teardown promise is built once and cached, so
+       ;; a second terminate() returns the same in-flight promise and
+       ;; awaits real completion rather than resolving early.
+       ;;
+       ;; Two-phase: (1) ask each worker's `__worker_router__`
+       ;; coordinator to run its registered destroys while the Comlink
+       ;; RPC channel is still live, then (2) tear down the underlying
+       ;; Worker/MessagePort handles. Destroys happen in parallel across
+       ;; workers; one bad destroy is logged inside the worker and
+       ;; doesn't block the rest. Dead workers are skipped in phase 1
+       ;; (their RPC would never settle) and live ones are capped at
+       ;; SHUTDOWN-TIMEOUT-MS for the same reason. The terminated flag
+       ;; is stamped on every record first so calls through in-flight
+       ;; proxies reject instead of dispatching into torn-down workers.
+       (fn []
+         (when (nil? @terminate-promise)
+           (.forEach records-arr
+                     (fn [r]
+                       (set! (.-terminated r) true)
+                       ;; The teardown is the next step, and a Comlink
+                       ;; call to a worker after its teardown does not
+                       ;; settle.
+                       (fail-waiters r "worker-router: pool terminated")))
+           (vreset! terminate-promise
+                    (-> (js/Promise.allSettled
+                         (.map records-arr
+                               (fn [r]
+                                 (if (.-dead r)
+                                   (js/Promise.resolve)
+                                   (let [coord (aget (.-proxy r)
+                                                     WORKER-ROUTER-COORDINATOR-KEY)]
+                                     (if (and coord (fn? (.-shutdown coord)))
+                                       (resolve-within (.shutdown coord)
+                                                       shutdown-timeout
+                                                       (.-waiters r))
+                                       (js/Promise.resolve)))))))
+                        (.then
+                         (fn [_]
+                           (js/Promise.allSettled
+                            (.map records-arr
+                                  (fn [r] ((.-terminate (.-handle r))))))))
+                        (.then (fn [_] js/undefined)))))
+         @terminate-promise)}))
 
 (defn ^:async ^:private create-pool
   "Spawn `opts.size` workers, post the bootstrap message to each, await
@@ -455,34 +579,21 @@
         (throw (.-reason (aget rejected 0))))
       (let [records-arr (.map handles
                               (fn [handle idx]
-                                ;; `signal` rejects when this worker becomes
-                                ;; unusable (pool terminated or worker died);
-                                ;; count-call races in-flight calls against it
-                                ;; so they reject instead of hanging on a
-                                ;; Comlink call that will never settle. The
-                                ;; terminal .catch keeps an un-raced rejection
-                                ;; (terminate on an idle worker) from surfacing
-                                ;; as an unhandledRejection.
-                                (let [reject-box (volatile! nil)
-                                      signal (new js/Promise
-                                                  (fn [_ reject]
-                                                    (vreset! reject-box reject)))]
-                                  (.catch signal (fn [_]))
-                                  #js {:index idx
-                                       :handle handle
-                                       :proxy (Comlink/wrap (.-endpoint handle))
-                                       :pending 0
-                                       :claims 0
-                                       :dead false
-                                       :terminated false
-                                       :signal signal
-                                       :signalReject @reject-box})))]
+                                #js {:index idx
+                                     :handle handle
+                                     :proxy (Comlink/wrap (.-endpoint handle))
+                                     ;; The `reject` of each call in flight.
+                                     ;; Refer to count-call.
+                                     :waiters (new js/Set)
+                                     :claims 0
+                                     :dead false
+                                     :terminated false}))]
         ;; Attach liveness listeners BEFORE the ready handshake so no worker is
         ;; ever without an error/exit listener. A worker that dies in the
         ;; window between posting ready and here would otherwise go unflagged
-        ;; (its death unobserved, so calls to it hang and its signal never
-        ;; fires) and, on node, its unhandled 'error' event would take the host
-        ;; process down. watch-liveness runs for the worker's whole life;
+        ;; (its death unobserved, so calls to it hang) and, on node, its
+        ;; unhandled 'error' event would take the host process down.
+        ;; watch-liveness runs for the worker's whole life;
         ;; await-ready adds and removes only its own bootstrap listeners, so
         ;; the two never leave a gap.
         (.forEach records-arr (fn [r] (watch-liveness r)))
@@ -493,99 +604,12 @@
            (js/Promise.all
             (.map handles (fn [h] (await-ready h bootstrap-timeout)))))
           (catch :default err
+            (.forEach records-arr (fn [r] (set! (.-terminated r) true)))
             (await
              (js/Promise.allSettled
               (.map handles (fn [h] ((.-terminate h))))))
             (throw err)))
-        (let [registered-modules (new js/Set keys-arr)
-              ;; Holds the in-flight teardown promise. nil until terminate()
-              ;; is first called; set synchronously on that call so both
-              ;; assert-live (dispatch guard) and repeat terminate() calls
-              ;; observe it immediately and share the one teardown.
-              terminate-promise  (volatile! nil)
-              assert-live (fn []
-                            (when @terminate-promise
-                              (throw (js/Error. "worker-router: pool terminated"))))]
-          #js {:size size
-             :runtime runtime
-             :registeredModules registered-modules
-             :worker
-             (fn [index]
-               (assert-live)
-               (when (or (not (js/Number.isInteger index))
-                         (< index 0)
-                         (>= index size))
-                 (throw (js/RangeError.
-                         (str "worker-router: worker index " index
-                              " out of range [0, " size ")"))))
-               (dispatching-proxy (aget records-arr index)
-                                  registered-modules))
-             :any
-             (fn []
-               (assert-live)
-               (any-proxy records-arr registered-modules #js []))
-             :claim
-             (fn []
-               (assert-live)
-               (let [worker (pick-least-loaded records-arr)]
-                 (set! (.-claims worker) (inc (.-claims worker)))
-                 (let [released (volatile! false)
-                       release  (fn []
-                                  (when-not @released
-                                    (vreset! released true)
-                                    (set! (.-claims worker)
-                                          (dec (.-claims worker)))))]
-                   #js {:index (.-index worker) :release release})))
-             :terminate
-             ;; Returns a Promise directly (no inner async/await): squint
-             ;; doesn't propagate `^:async` onto anonymous `fn` forms nested
-             ;; in `#js {}` value positions, so an `await` here would land in
-             ;; a non-async function and fail compile. Observationally
-             ;; equivalent for callers that `await pool.terminate()`.
-             ;;
-             ;; Idempotent: the teardown promise is built once and cached, so
-             ;; a second terminate() returns the same in-flight promise and
-             ;; awaits real completion rather than resolving early.
-             ;;
-             ;; Two-phase: (1) ask each worker's `__worker_router__`
-             ;; coordinator to run its registered destroys while the Comlink
-             ;; RPC channel is still live, then (2) tear down the underlying
-             ;; Worker/MessagePort handles. Destroys happen in parallel across
-             ;; workers; one bad destroy is logged inside the worker and
-             ;; doesn't block the rest. Dead workers are skipped in phase 1
-             ;; (their RPC would never settle) and live ones are capped at
-             ;; SHUTDOWN-TIMEOUT-MS for the same reason. The terminated flag
-             ;; is stamped on every record first so calls through in-flight
-             ;; proxies reject instead of dispatching into torn-down workers.
-             (fn []
-               (when (nil? @terminate-promise)
-                 (.forEach records-arr
-                           (fn [r]
-                             (set! (.-terminated r) true)
-                             ;; Reject calls still in flight when terminate()
-                             ;; lands; the workers are about to be torn down,
-                             ;; so their Comlink calls would never settle.
-                             ((.-signalReject r)
-                              (js/Error. "worker-router: pool terminated"))))
-                 (vreset! terminate-promise
-                          (-> (js/Promise.allSettled
-                               (.map records-arr
-                                     (fn [r]
-                                       (if (.-dead r)
-                                         (js/Promise.resolve)
-                                         (let [coord (aget (.-proxy r)
-                                                           WORKER-ROUTER-COORDINATOR-KEY)]
-                                           (if (and coord (fn? (.-shutdown coord)))
-                                             (resolve-within (.shutdown coord)
-                                                             shutdown-timeout)
-                                             (js/Promise.resolve)))))))
-                              (.then
-                               (fn [_]
-                                 (js/Promise.allSettled
-                                  (.map records-arr
-                                        (fn [r] ((.-terminate (.-handle r))))))))
-                              (.then (fn [_] js/undefined)))))
-               @terminate-promise)})))))
+        (pool-object records-arr (new js/Set keys-arr) runtime shutdown-timeout)))))
 
 ;; Class-like export mirroring the TS surface: JS callers use
 ;; `WorkerPool.create(opts)`, Squint callers `(.create WorkerPool opts)`.

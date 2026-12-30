@@ -24,6 +24,19 @@ export interface HandlerSpec {
   destroy?: unknown;
 }
 
+/**
+ * The second argument that the worker bootstrap gives to the factory of a
+ * handler module, or to `handler.init`.
+ */
+export interface HandlerContext {
+  /**
+   * Comlink transfer of the Comlink copy that the worker sends through. A
+   * handler marks a result with it, and the result moves to the caller
+   * with no copy.
+   */
+  transfer<T>(value: T, transfers: readonly object[]): T;
+}
+
 export interface PoolOptions {
   /** Worker count, or "auto" to resolve from navigator.hardwareConcurrency. */
   size: number | "auto";
@@ -63,7 +76,7 @@ export function spawn(bootstrapUrl: string): Promise<WorkerHandle>;
  * Comlink transfer, re-exported so callers mark transferables against the
  * same comlink instance the pool's proxies send through.
  */
-export function transfer<T>(value: T, transfers: Transferable[]): T;
+export function transfer<T>(value: T, transfers: readonly object[]): T;
 
 export interface WorkerClaim {
   /** Pool index of the claimed worker. */

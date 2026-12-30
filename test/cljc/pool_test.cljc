@@ -56,12 +56,18 @@
   (.-href (new js/URL "../fixtures/silent-bootstrap.mjs" js/import.meta.url)))
 (def hang-destroy-url
   (.-href (new js/URL "../fixtures/hang-destroy-handler.mjs" js/import.meta.url)))
+(def exit-destroy-url
+  (.-href (new js/URL "../fixtures/exit-destroy-handler.mjs" js/import.meta.url)))
 (def slow-url
   (.-href (new js/URL "../fixtures/slow-handler.mjs" js/import.meta.url)))
 (def crash-inflight-url
   (.-href (new js/URL "../fixtures/crash-inflight-handler.mjs" js/import.meta.url)))
 (def window-crash-url
   (.-href (new js/URL "../fixtures/window-crash-handler.mjs" js/import.meta.url)))
+(def buffer-url
+  (.-href (new js/URL "../fixtures/buffer-handler.mjs" js/import.meta.url)))
+(def transfer-url
+  (.-href (new js/URL "../fixtures/transfer-handler.mjs" js/import.meta.url)))
 
 ;; Records any uncaughtException that reaches the host process. A worker that
 ;; dies in the bootstrap window used to surface its 'error' event here (an
@@ -508,6 +514,18 @@
       (is (= "terminated" outcome)
           "terminate() must complete despite the dead worker"))))
 
+(deftest ^:async any-skips-a-dead-worker
+  ;; Contract: any() does not pick a dead worker while a live worker
+  ;; remains. With equal load, any() picks the lowest index, and that is the
+  ;; dead worker 0 here. A call that went to worker 0 would reject.
+  (let [pool (await (make-pool #js {:d #js {:module exit-url}} 2))]
+    (try
+      (is (= "dying" (await (.die (.-d (.worker pool 0))))))
+      (await (new js/Promise (fn [resolve] (js/setTimeout resolve 200))))
+      (is (= "pong" (await (.ping (.-d (.any pool))))))
+      (finally
+        (await ((.-terminate pool)))))))
+
 (deftest ^:async in-flight-call-rejects-when-terminate-races
   ;; Contract: a call already dispatched when terminate() is invoked must
   ;; settle (reject with "pool terminated"), not hang forever. terminate()
@@ -544,6 +562,10 @@
   (let [pool (await (make-pool #js {:c #js {:module crash-inflight-url}} 1))]
     (is (= "pong" (await (.ping (.-c (.worker pool 0))))))
     (let [inflight (.slowThenDie (.-c (.worker pool 0)) 80)
+          ;; A second call settles while the first call is in flight. It
+          ;; must not remove the first call from the calls that the death
+          ;; of the worker rejects.
+          _        (await (.ping (.-c (.worker pool 0))))
           outcome  (await
                     (js/Promise.race
                      #js [(.then inflight
@@ -557,6 +579,118 @@
       (is (.startsWith outcome "rejected:")
           (str "in-flight call should reject on worker crash, got: " outcome)))
     (await ((.-terminate pool)))))
+
+(defn ^:async ^:private array-buffer-bytes-after-gc
+  "The ArrayBuffer memory of this thread after garbage collection.
+   Because V8 can free the memory of a buffer some time after the
+   collection that finds the buffer, this function collects four times."
+  []
+  (doseq [_ (range 4)]
+    (await (new js/Promise (fn [resolve] (js/setTimeout resolve 20))))
+    (js/globalThis.gc))
+  (.-arrayBuffers (js/process.memoryUsage)))
+
+(deftest ^:async settled-call-results-are-not-retained
+  ;; Contract: after a call settles, the pool does not keep its result.
+  ;; Regression: count-call raced each call against a promise that lived
+  ;; as long as the worker, and that promise kept each result. 20 calls of
+  ;; 2 MiB kept 40 MiB. The limit of 8 MiB is far below 40 MiB. It is above
+  ;; the memory of the last buffers, which V8 can free late.
+  (is (fn? js/globalThis.gc) "run node with --expose-gc")
+  (let [pool  (await (make-pool #js {:b #js {:module buffer-url}} 1))
+        n     (* 2 1024 1024)
+        calls 20
+        ;; Because the result stays in this frame only, the test keeps no
+        ;; buffer.
+        call  (fn ^:async call []
+                (.-length (await (.bytes (.-b (.worker pool 0)) n))))]
+    (try
+      (let [before (await (array-buffer-bytes-after-gc))
+            total  (loop [i 0 total 0]
+                     (if (< i calls)
+                       (recur (inc i) (+ total (await (call))))
+                       total))
+            kept   (- (await (array-buffer-bytes-after-gc)) before)]
+        (is (= (* calls n) total) "each call returned its buffer")
+        (is (< kept (* 4 n))
+            (str "settled calls kept " kept " bytes of ArrayBuffer memory")))
+      (finally
+        (await ((.-terminate pool)))))))
+
+(defn ^:async ^:private pool-with-init-payload
+  "A pool of one worker. Its handler gets an `init` payload of `n` bytes.
+   Because the payload exists only in this frame, the caller does not keep
+   it."
+  [n]
+  (await (make-pool #js {:echo #js {:module echo-url
+                                    :init #js {:bytes (js/Uint8Array. n)}}}
+                    1)))
+
+(deftest ^:async create-does-not-keep-init-payload
+  ;; Contract: after create() resolves, the pool does not keep an `init`
+  ;; payload. Regression: the functions of the pool shared a scope with the
+  ;; options of create(). The pool kept a payload of 10 MiB for its life.
+  ;; The limit is one half of the payload.
+  (is (fn? js/globalThis.gc) "run node with --expose-gc")
+  (let [n      (* 10 1024 1024)
+        before (await (array-buffer-bytes-after-gc))
+        pool   (await (pool-with-init-payload n))]
+    (try
+      (let [kept (- (await (array-buffer-bytes-after-gc)) before)]
+        (is (< kept (/ n 2))
+            (str "the pool kept " kept " bytes of ArrayBuffer memory after create()")))
+      (finally
+        (await ((.-terminate pool)))))))
+
+(deftest ^:async failed-call-releases-its-load
+  ;; Contract: a call that fails leaves no load on its worker. With equal
+  ;; load, any() picks worker 0. If a call that fails stayed in the load of
+  ;; worker 0, any() would pick worker 1. The first call rejects in the
+  ;; worker. The second call throws before Comlink sends a message, because
+  ;; Comlink reads a property of each argument.
+  (let [pool   (await
+                (make-pool
+                 #js {:counter #js {:module counter-url :init #js {:start 0}}}
+                 2))
+        fails? (fn ^:async fails? [thunk]
+                 (try (await (thunk)) false (catch :default _ true)))
+        poison (new js/Proxy #js {}
+                    #js {:get (fn [] (throw (js/Error. "poison")))})]
+    (try
+      (is (await (fails? (fn [] (.nope (.-counter (.worker pool 0)))))))
+      (await (.inc (.-counter (.any pool))))
+      (is (= 1 (await (.get (.-counter (.worker pool 0)))))
+          "after a call that rejected, any() still picks worker 0")
+      (is (await (fails? (fn [] (.inc (.-counter (.worker pool 0)) poison)))))
+      (await (.inc (.-counter (.any pool))))
+      (is (= 2 (await (.get (.-counter (.worker pool 0)))))
+          "after a call that threw before dispatch, any() still picks worker 0")
+      (finally
+        (await ((.-terminate pool)))))))
+
+(deftest ^:async late-rejection-after-terminate-is-handled
+  ;; Contract: terminate() rejects a call in flight, and the subsequent
+  ;; rejection of the Comlink call is not an unhandled rejection. Node
+  ;; makes an unhandled rejection an uncaughtException, and host-uncaught
+  ;; records it. Because the destroy of the fixture does not settle, the
+  ;; worker stays alive for shutdownTimeoutMs and sends its rejection in
+  ;; that time.
+  (let [before   (.-length host-uncaught)
+        pool     (await
+                  (.create WorkerPool
+                           #js {:size 1
+                                :bootstrap bootstrap-url
+                                :shutdownTimeoutMs 300
+                                :handlers #js {:h #js {:module hang-destroy-url}}}))
+        inflight (.nope (.-h (.worker pool 0)))
+        term     ((.-terminate pool))
+        err      (try (await inflight) nil (catch :default e e))]
+    (is (.includes (or (some-> err .-message) "") "pool terminated")
+        "terminate() rejects the call in flight")
+    (await term)
+    (is (= before (.-length host-uncaught))
+        (str "the late rejection reached the host: "
+             (.join (.slice host-uncaught before) " | ")))))
 
 (deftest ^:async create-window-worker-crash-is-contained
   ;; Contract: a worker that dies (async throw) in the window between posting
@@ -669,21 +803,100 @@
       (is (< (- (.now js/Date) t0) 4000)
           "terminate should give up on the hung destroy promptly"))))
 
+(deftest ^:async terminate-settles-promptly-when-worker-dies-in-destroy
+  ;; A worker that exits during destroy() must settle terminate() via the
+  ;; death waiter instead of waiting for shutdownTimeoutMs.
+  (let [pool (await
+              (.create WorkerPool
+                       #js {:size 1
+                            :bootstrap bootstrap-url
+                            :shutdownTimeoutMs 3000
+                            :handlers #js {:d #js {:module exit-destroy-url}}}))]
+    (is (= "pong" (await (.ping (.-d (.worker pool 0))))))
+    (let [t0 (.now js/Date)]
+      (await ((.-terminate pool)))
+      (is (< (- (.now js/Date) t0) 1000)
+          "terminate should settle promptly on worker exit during destroy"))))
+
+(deftest ^:async reentrant-terminate-during-call-rejects-promptly
+  ;; If pool.terminate() is invoked synchronously while Comlink inspects a
+  ;; call argument, count-call must reject the call immediately instead of
+  ;; adding it to waiters and hanging.
+  (let [pool     (await (make-pool #js {:echo #js {:module echo-url}} 1))
+        term-ref (atom nil)
+        trigger  (new js/Proxy #js {}
+                      #js {:get (fn [_target _prop]
+                                  (when (nil? @term-ref)
+                                    (reset! term-ref ((.-terminate pool))))
+                                  js/undefined)})
+        outcome  (await
+                  (js/Promise.race
+                   #js [(.then (.echo (.-echo (.worker pool 0)) trigger)
+                               (fn [v] (str "resolved:" v))
+                               (fn [e] (str "rejected:" (.-message e))))
+                        (new js/Promise
+                             (fn [resolve]
+                               (js/setTimeout (fn [] (resolve "HUNG")) 1000)))]))]
+    (when @term-ref (await @term-ref))
+    (is (not= "HUNG" outcome)
+        "re-entrant terminate during call must reject, not hang")
+    (is (.includes outcome "pool terminated")
+        (str "expected pool terminated rejection, got: " outcome))))
+
+(deftest ^:async failed-create-does-not-log-unexpected-sibling-exit
+  ;; When create() fails and tears down healthy sibling workers, those
+  ;; intentional terminations must not log "exited unexpectedly".
+  (let [orig     (.-error js/console)
+        captured (js/Array.)]
+    (set! (.-error js/console)
+          (fn [& args] (.push captured (.join (js/Array.from args) " "))))
+    (try
+      (try
+        (await
+         (.create WorkerPool
+                  #js {:size 2
+                       :bootstrap bootstrap-url
+                       :handlers #js {:bad #js {:module "file:///nonexistent-worker-router-test.mjs"}}}))
+        (catch :default _ nil))
+      (await (new js/Promise (fn [resolve] (js/setTimeout resolve 150))))
+      (is (not (some (fn [m] (.includes m "exited unexpectedly")) captured))
+          (str "failed create teardown must not log unexpected exits; captured: "
+               (.join captured " || ")))
+      (finally
+        (set! (.-error js/console) orig)))))
+
 (deftest ^:async proxies-tolerate-probe-keys
   ;; JSON.stringify, string coercion, and promise assimilation probe
-  ;; toJSON/valueOf/toString/constructor/then as string keys. Both proxy
-  ;; flavors must delegate these to the raw target: worker(i) used to
-  ;; throw unknown-module-key on them, and any() used to record toJSON
-  ;; as a call path, turning stringify into a live RPC. Typo strictness
-  ;; must survive for every other key.
+  ;; toJSON/valueOf/toString/constructor/then as string keys. The proxy of
+  ;; worker(i) and of any() must give these to its raw target, and must not
+  ;; record them as a call path. The proxy is a function, and
+  ;; JSON.stringify gives no text for a function. Typo strictness must
+  ;; survive for every other key.
   (let [pool (await (make-pool #js {:echo #js {:module echo-url}} 1))]
     (try
-      (is (= "{}" (js/JSON.stringify (.worker pool 0))))
+      (is (= "{}" (js/JSON.stringify #js {:p (.worker pool 0)})))
       (is (= "{}" (js/JSON.stringify #js {:p (.any pool)})))
-      (is (= "[object Object]" (str (.worker pool 0))))
+      (is (string? (str (.worker pool 0))))
       (is (string? (str (.any pool))))
       (is (thrown-with-msg? js/Error #"unknown module key"
                             (.-nope (.worker pool 0))))
+      (finally
+        (await ((.-terminate pool)))))))
+
+(deftest ^:async stringify-of-a-module-proxy-sends-no-call
+  ;; Regression: JSON.stringify read `toJSON` on the module proxy of
+  ;; worker(i), and that read became a call to a method that does not exist.
+  ;; The rejection of the call had no handler. Node makes an unhandled
+  ;; rejection an uncaughtException, and host-uncaught records it.
+  (let [before (.-length host-uncaught)
+        pool   (await (make-pool #js {:echo #js {:module echo-url}} 1))]
+    (try
+      (is (= "{}" (js/JSON.stringify #js {:w (.-echo (.worker pool 0))
+                                          :a (.-echo (.any pool))})))
+      (await (new js/Promise (fn [resolve] (js/setTimeout resolve 100))))
+      (is (= before (.-length host-uncaught))
+          (str "a call reached the worker and rejected: "
+               (.join (.slice host-uncaught before) " | ")))
       (finally
         (await ((.-terminate pool)))))))
 
@@ -726,6 +939,24 @@
         (is (= 0 (.-byteLength buf)) "source buffer should be detached")
         (is (= 0 (.-length coords)))
         (is (= #js [1 2 3 4] (js/Array.from out))))
+      (finally
+        (await ((.-terminate pool)))))))
+
+(deftest ^:async handler-moves-its-result-with-the-context-transfer
+  ;; Contract: the bootstrap gives each handler module the `transfer` of the
+  ;; Comlink copy that the worker sends through, as the second argument of
+  ;; `init` or of a factory. A result with that mark moves to the caller:
+  ;; the caller gets the bytes, and the buffer of the worker is detached.
+  (let [pool (await (make-pool #js {:t #js {:module transfer-url}
+                                    :f #js {:module factory-url}}
+                               1))]
+    (try
+      (let [out (await (.bytes (.-t (.worker pool 0)) 1024))]
+        (is (= 1024 (.-byteLength out)))
+        (is (= 0 (await (.lastByteLength (.-t (.worker pool 0)))))
+            "the buffer of the worker is detached after the move"))
+      (is (= true (await (.canTransfer (.-f (.worker pool 0)))))
+          "a factory gets the context too")
       (finally
         (await ((.-terminate pool)))))))
 
@@ -900,13 +1131,67 @@
           (await (js/Promise. (fn [resolve] (.close server-a resolve))))
           (await (js/Promise. (fn [resolve] (.close server-b resolve)))))))))
 
+;; A browser reports the death of a worker differently from node, and the
+;; node tests cannot examine it. An uncaught error gives the page an 'error'
+;; event while the worker continues to run. A worker that closes itself
+;; gives the page no event. After each of the two, the call in flight must
+;; reject, a subsequent call must reject, and the worker must stop.
+(deftest ^:async browser-worker-death-rejects-calls-and-stops-the-worker
+  (let [server (make-eval-server)]
+    (await (js/Promise. (fn [resolve] (.listen server 0 "127.0.0.1" resolve))))
+    (let [port    (.-port (.address server))
+          browser (await (.launch chromium #js {:headless true}))]
+      (try
+        (let [page       (await (.newPage browser))
+              pageerrors (js/Array.)]
+          (.on page "pageerror" (fn [err] (.push pageerrors (.-message err))))
+          (await (.goto page (str "http://127.0.0.1:" port
+                                  "/test/fixtures/browser-liveness.html")
+                        #js {:waitUntil "load"}))
+          (await (.waitForFunction page "window.__livenessDone === true"
+                                   nil #js {:timeout 20000}))
+          (let [out (await (.evaluate page "window.__liveness"))]
+            (is (nil? (.-error out)) (str "the page failed: " (.-error out)))
+            (is (= 0 (.-length (or (.-windowErrors out) #js [])))
+                (str "contained worker error reached window.onerror: "
+                     (.join (or (.-windowErrors out) #js []) " | ")))
+            (is (= 0 (.-length pageerrors))
+                (str "contained worker error triggered pageerror: "
+                     (.join pageerrors " | ")))
+            (doseq [[label result] [["an uncaught error" (.-uncaughtError out)]
+                                    ["a self-close" (.-selfClose out)]]]
+              (is (.startsWith (str (some-> result .-inFlight)) "rej:")
+                  (str "after " label ", the call in flight: "
+                       (some-> result .-inFlight)))
+              (is (.includes (str (some-> result .-next)) "is dead")
+                  (str "after " label ", a subsequent call: "
+                       (some-> result .-next)))
+              (is (= 0 (some-> result .-aliveAfterDeath))
+                  (str "after " label ", the worker continued to run")))))
+        (finally
+          (await (.close browser))
+          (await (js/Promise. (fn [resolve] (.close server resolve)))))))))
+
 ;; Run on module load. node test/cljc/pool_test.mjs imports this file;
 ;; deftest forms above register at top level; run-tests then iterates
 ;; the registry and awaits any Promise each test returns. Exit non-zero
 ;; if any test failed or errored so bb test:cljs reports a real failure.
+;;
+;; A test that waits on a promise that does not settle leaves node with no
+;; work. Node then exits before the summary, and its default exit code is 0.
+;; The exit code is thus 1 until the summary shows no failure.
+(set! (.-exitCode js/process) 1)
+(def summary-done? (atom false))
+(.on js/process "exit"
+     (fn [_code]
+       (when-not @summary-done?
+         (js/console.error
+          "pool-test: node exited before the summary. A test waits on a promise that does not settle."))))
 (.then (t/run-tests)
        (fn [results]
          (let [fail (or (get results "fail") 0)
                err  (or (get results "error") 0)]
-           (when (pos? (+ fail err))
-             (.exit js/process 1)))))
+           (reset! summary-done? true)
+           (if (pos? (+ fail err))
+             (.exit js/process 1)
+             (set! (.-exitCode js/process) 0)))))

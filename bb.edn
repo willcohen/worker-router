@@ -75,9 +75,10 @@ test/cljc/pool_test.cljc). The test module registers each deftest at top
 level and calls cljs.test/run-tests on import; the node invocation just
 imports it. Depends on build (impl) and squint:test:pool (suite) so a
 stale .cljc edit on either side doesn't sneak into the run. Needs a
-Playwright chromium install for the browser-eval case."
+Playwright chromium install for the browser-eval case. The memory test
+calls gc(), which node supplies only with --expose-gc."
    :depends [build squint:test:pool]
-   :task (shell "node" "test/cljc/pool_test.mjs")}
+   :task (shell "node" "--expose-gc" "test/cljc/pool_test.mjs")}
 
   test
   {:doc "Alias for test:cljs, the single functional test suite."

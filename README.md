@@ -195,8 +195,23 @@ await pool.any().geo.project(transfer(coords, [coords.buffer]));
 
 Import `transfer` from this package. Comlink keeps the mark in a table
 owned by one copy of its module, so a mark from a different copy does
-nothing: the pool copies the buffer and reports no error. Return values
-have no matching mark, so a result comes back as a copy.
+nothing: the pool copies the buffer and reports no error.
+
+A result is also a copy, unless the handler marks it. Each worker has its
+own copy of Comlink. The bootstrap gives the `transfer` of that copy to
+each handler module, as the second argument of `create` or of
+`handler.init`:
+
+```js
+export function create(init, { transfer }) {
+  return {
+    project(coords) {
+      const out = projectCoords(coords);
+      return transfer(out, [out.buffer]);  // out is detached in the worker
+    },
+  };
+}
+```
 
 ## Shutting down
 
@@ -216,6 +231,13 @@ that crashed, the pool rejects it instead of leaving it wedged, and
 uncaught throw or an unexpected non-zero exit) is logged with
 `console.error`, so you see it went away rather than only meeting a later
 rejection.
+
+A browser reports less than Node does. After an uncaught error in a
+worker, a browser continues to run the worker. The pool stops that worker,
+as Node does. A browser gives no event when a worker stops for a different
+cause. The bootstrap tells the pool when a handler calls `self.close()`.
+If the browser itself stops a worker, the pool cannot know, and a call to
+that worker does not settle.
 
 ## License
 

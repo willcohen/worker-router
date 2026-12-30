@@ -21,7 +21,7 @@
 
 const WORKER_ROUTER_COORDINATOR_KEY = "__worker_router__";
 
-async function loadHandler(spec) {
+async function loadHandler(spec, context) {
   const mod = await import(spec.module);
   const pick = mod.default ?? mod.handler ?? mod.create;
   if (!pick) {
@@ -31,10 +31,10 @@ async function loadHandler(spec) {
   }
   let handler;
   if (typeof pick === "function") {
-    handler = await pick(spec.init);
+    handler = await pick(spec.init, context);
   } else {
     if (typeof pick.init === "function") {
-      await pick.init(spec.init);
+      await pick.init(spec.init, context);
     }
     handler = pick;
   }
@@ -42,11 +42,11 @@ async function loadHandler(spec) {
   return { handler, destroy };
 }
 
-async function loadAllHandlers(handlers) {
+async function loadAllHandlers(handlers, context) {
   const exposed = {};
   const destroys = [];
   for (const [key, spec] of Object.entries(handlers)) {
-    const loaded = await loadHandler(spec);
+    const loaded = await loadHandler(spec, context);
     exposed[key] = loaded.handler;
     if (loaded.destroy) {
       const destroyArgs = spec.destroy;
@@ -73,9 +73,16 @@ async function loadAllHandlers(handlers) {
   return { exposed };
 }
 
+// Comlink keeps a transfer mark in a table of one copy of its module.
+// Because a handler can mark a result only with the copy that sends the
+// result, each handler gets the `transfer` of that copy.
+function handlerContext(Comlink) {
+  return { transfer: Comlink.transfer };
+}
+
 function isNode() {
   const mp = globalThis.process;
-  return typeof mp !== "undefined" && typeof mp.versions?.node === "string";
+  return typeof mp?.versions?.node === "string";
 }
 
 async function main() {
@@ -91,7 +98,10 @@ async function main() {
         // Node resolves bare specifiers via node_modules, so comlinkUrl is
         // optional here; fall back to the bare import for older pools.
         const Comlink = await import(msg.comlinkUrl ?? "comlink");
-        const { exposed } = await loadAllHandlers(msg.handlers);
+        const { exposed } = await loadAllHandlers(
+          msg.handlers,
+          handlerContext(Comlink),
+        );
         Comlink.expose(exposed, nodeEndpoint(parentPort));
         parentPort.postMessage({ type: "worker-router/ready" });
       } catch (err) {
@@ -105,13 +115,23 @@ async function main() {
       }
     });
   } else {
+    // A browser gives the page no event when a worker closes itself, and a
+    // call to that worker does not settle. Tell the pool before the close.
+    const close = self.close.bind(self);
+    self.close = () => {
+      self.postMessage({ type: "worker-router/closing" });
+      close();
+    };
     const onMessage = async (ev) => {
       self.removeEventListener("message", onMessage);
       try {
         // Browser worker realm has no import map -> the pool sends comlink's
         // already-resolved absolute URL in the bootstrap message.
         const Comlink = await import(ev.data.comlinkUrl);
-        const { exposed } = await loadAllHandlers(ev.data.handlers);
+        const { exposed } = await loadAllHandlers(
+          ev.data.handlers,
+          handlerContext(Comlink),
+        );
         Comlink.expose(exposed, self);
         self.postMessage({ type: "worker-router/ready" });
       } catch (err) {

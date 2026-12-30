@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>worker-router browser liveness probe</title>
+<!--
+  Copyright (c) 2026 Will Cohen
+
+  Part of worker-router, under the Apache License v2.0 with LLVM Exceptions.
+  See LICENSE for license information.
+  SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+  Loaded by the browser liveness case in test/cljc/pool_test.cljc. A browser
+  gives the page an 'error' event for an uncaught error in a worker, and the
+  worker continues to run. It gives no event when a worker closes itself.
+  For each of the two cases, this page makes a pool of one worker and
+  records three results in window.__liveness:
+
+  - how the call in flight settles,
+  - how a subsequent call settles,
+  - the number of `alive` messages that the worker sends after the pool
+    marks it dead.
+-->
+<script type="importmap">
+{
+  "imports": {
+    "comlink": "/node_modules/comlink/dist/esm/comlink.mjs",
+    "squint-cljs/core.js": "/node_modules/squint-cljs/src/squint/core.js"
+  }
+}
+</script>
+<script type="module">
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const settle = (promise) => Promise.race([
+    promise.then((v) => 'ok:' + v, (e) => 'rej:' + e.message),
+    sleep(2000).then(() => 'HUNG'),
+  ]);
+  let alive = 0;
+  new BroadcastChannel('worker-router-test-alive').onmessage = () => { alive++; };
+  const windowErrors = [];
+  window.addEventListener('error', (ev) => {
+    windowErrors.push(ev && ev.message ? ev.message : String(ev));
+  });
+
+  const run = async (cp, method) => {
+    const pool = await cp.WorkerPool.create({
+      size: 1,
+      bootstrap: new URL('/dist/worker-bootstrap.mjs', location.href).href,
+      handlers: {
+        h: { module: new URL('/test/fixtures/browser-death-handler.mjs', location.href).href },
+      },
+    });
+    const inFlight = await settle(pool.worker(0).h[method]());
+    const next = await settle(pool.worker(0).h.ping());
+    // Messages that the worker sent before it stopped can arrive in this time.
+    await sleep(100);
+    const before = alive;
+    await sleep(300);
+    const aliveAfterDeath = alive - before;
+    await pool.terminate();
+    return { inFlight, next, aliveAfterDeath };
+  };
+
+  const out = {};
+  try {
+    const cp = await import('/dist/index.mjs');
+    out.uncaughtError = await run(cp, 'hangThenThrow');
+    out.selfClose = await run(cp, 'hangThenClose');
+    out.windowErrors = windowErrors;
+  } catch (err) {
+    out.error = err && err.message ? err.message : String(err);
+  }
+  window.__liveness = out;
+  window.__livenessDone = true;
+</script>
+</head>
+<body>
+<pre id="status">probing...</pre>
+</body>
+</html>
