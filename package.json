@@ -11,8 +11,8 @@
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "import": "./dist/index.mjs",
-      "types": "./dist/index.d.ts"
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs"
     },
     "./worker-bootstrap": {
       "import": "./dist/worker-bootstrap.mjs"
@@ -25,17 +25,21 @@
     "CHANGELOG.md"
   ],
   "scripts": {
-    "build": "rm -rf dist && mkdir -p dist && (cd src/cljc && npx squint compile pool.cljc) && npx esbuild src/cljc/pool.mjs --bundle --format=esm --banner:js=\"/*\n * Copyright (c) 2026 Will Cohen\n *\n * Part of worker-router, under the Apache License v2.0 with LLVM Exceptions.\n * See LICENSE for license information.\n * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n */\" --external:comlink --external:squint-cljs/* --external:node:* --outfile=dist/index.mjs && cp src/worker-bootstrap.mjs dist/worker-bootstrap.mjs && cp src/index.d.ts dist/index.d.ts",
-    "pretest": "npm run build && (cd test/cljc && npx squint compile pool_test.cljc)",
+    "build": "rm -rf dist && mkdir -p dist && (cd src/cljc && squint compile pool.cljc) && esbuild src/cljc/pool.mjs --bundle --format=esm --banner:js=\"/*\n * Copyright (c) 2026 Will Cohen\n *\n * Part of worker-router, under the Apache License v2.0 with LLVM Exceptions.\n * See LICENSE for license information.\n * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n */\" --external:comlink --external:squint-cljs/* --external:node:* --outfile=dist/index.mjs && cp src/worker-bootstrap.mjs dist/worker-bootstrap.mjs && cp src/index.d.ts dist/index.d.ts",
+    "prepack": "npm run build",
+    "pretest": "npm run build && (cd test/cljc && squint compile pool_test.cljc)",
     "test": "node test/cljc/pool_test.mjs"
   },
   "dependencies": {
-    "comlink": "^4.4.2",
-    "squint-cljs": "^0.14.208"
+    "comlink": "^4.4.2"
+  },
+  "peerDependencies": {
+    "squint-cljs": ">=0.16.215"
   },
   "devDependencies": {
-    "esbuild": "^0.27.3",
-    "playwright": "^1.61.1"
+    "esbuild": "^0.28.2",
+    "playwright": "^1.66.1",
+    "squint-cljs": "0.16.220"
   },
   "keywords": [
     "worker-router",

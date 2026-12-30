@@ -39,6 +39,15 @@ hand. worker-router removes that bookkeeping and adds three things:
 npm install @wcohen/worker-router
 ```
 
+The pool imports `squint-cljs/core.js` at run time. worker-router declares
+squint-cljs 0.16.215 or later as a peer dependency, and npm 7 and later
+install it automatically. If your package manager does not install peer
+dependencies, install squint-cljs too:
+
+```sh
+npm install @wcohen/worker-router squint-cljs
+```
+
 ## Usage
 
 A handler is an ES module. Its exported methods become callable through
